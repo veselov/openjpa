@@ -69,7 +69,8 @@ public class TestNewJavaObjectQuery extends SingleEMFTestCase {
     public void testNewJavaObjectNamedQueryResultList() {
         EntityManager em = emf.createEntityManager();
 
-        List<?> names = em.createNamedQuery("getDataSourceFieldById").getResultList();
+        // ESYNC-11037: an unbound parameter fails the query
+        List<?> names = em.createNamedQuery("getDataSourceFieldById").setParameter("id", "none").getResultList();
         assertNotNull(names);
         assertEquals(0, names.size());
     }

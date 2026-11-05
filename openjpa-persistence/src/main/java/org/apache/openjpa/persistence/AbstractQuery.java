@@ -68,16 +68,25 @@ public abstract class AbstractQuery<X> implements OpenJPAQuerySPI<X> {
     /**
      * Gets a map of values of each parameter indexed by their <em>original</em> key.
      *
-     * @return an empty map if no parameter is declared for this query. The unbound parameters has a value of null which
-     *         is indistinguishable from the value being bound to null.
+     * @return an empty map if no parameter is declared for this query. A parameter explicitly bound to null has a
+     *         value of null.
+     * @throws IllegalArgumentException
+     *             if a declared parameter has not been bound (ESYNC-11037). Such a parameter used to be passed to
+     *             the query as null, and the query ran. Stored procedures are exempt, as their OUT parameters are
+     *             declared but never bound.
      */
     Map<Object, Object> getParameterValues() {
         Map<Object, Object> result = new HashMap<>();
         if (_boundParams == null)
             return result;
+        boolean requireBound = !isProcedure();
         for (Map.Entry<Object, Parameter<?>> entry : getDeclaredParameters().entrySet()) {
             Object paramKey = entry.getKey();
             Parameter<?> param = entry.getValue();
+            if (requireBound && !isBound(param)) {
+                throw new IllegalArgumentException(_loc.get("param-missing", param, getQueryString(),
+                    getBoundParameterKeys()).getMessage());
+            }
             result.put(paramKey, _boundParams.get(param));
         }
         return result;

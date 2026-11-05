@@ -84,6 +84,8 @@ public class TestExternalizedParameter extends TestCase {
         QueryExpressions[] exps = getExpressions(em.createQuery(jpql)
                 .setParameter("token","MEDIUM")
                 .setParameter("token", "LARGE")
+                // ESYNC-11037: an unbound parameter fails the query
+                .setParameter("title", "XYZ")
                 .getResultList());
         assertNotNull(exps);
 

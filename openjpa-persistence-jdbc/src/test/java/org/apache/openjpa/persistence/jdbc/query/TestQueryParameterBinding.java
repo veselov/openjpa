@@ -22,6 +22,11 @@ import java.util.List;
 
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.Query;
+import jakarta.persistence.TypedQuery;
+import jakarta.persistence.criteria.CriteriaBuilder;
+import jakarta.persistence.criteria.CriteriaQuery;
+import jakarta.persistence.criteria.ParameterExpression;
+import jakarta.persistence.criteria.Root;
 
 import org.apache.openjpa.persistence.ArgumentException;
 import org.apache.openjpa.persistence.jdbc.query.domain.Binder;
@@ -263,6 +268,71 @@ public class TestQueryParameterBinding extends SingleEMFTestCase {
         assertEquals(1, list.size());
     }
 
+    /*
+     * ESYNC-11037: a declared parameter that is never bound fails the query. Before, a parameter of
+     * non-primitive type that was not bound was passed to the query as null, and the query ran.
+     * The InsufficientValues tests above leave a primitive (double) parameter unbound, which already failed.
+     */
+
+    public void testNamedNonPrimitiveParameterNotBoundFails() {
+        Query q = em.createQuery(JPQL + "WHERE p.p1=:p1 AND p.p2=:p2");
+        q.setParameter("p1", INT_VALUE);
+        fail(q);
+    }
+
+    public void testPositionalNonPrimitiveParameterNotBoundFails() {
+        Query q = em.createQuery(JPQL + "WHERE p.p1=?1 AND p.p2=?2");
+        q.setParameter(1, INT_VALUE);
+        fail(q);
+    }
+
+    public void testNamedParameterBoundToNullSucceeds() {
+        Query q = em.createQuery(JPQL + "WHERE p.p1=:p1 AND p.p2=:p2");
+        q.setParameter("p1", INT_VALUE);
+        q.setParameter("p2", null);
+        assertTrue(q.getResultList().isEmpty());
+    }
+
+    public void testCriteriaParameterNotBoundFails() {
+        CriteriaBuilder cb = em.getCriteriaBuilder();
+        CriteriaQuery<Binder> cq = cb.createQuery(Binder.class);
+        Root<Binder> root = cq.from(Binder.class);
+        ParameterExpression<String> p2 = cb.parameter(String.class, "p2");
+        cq.where(cb.equal(root.get("p2"), p2));
+        TypedQuery<Binder> q = em.createQuery(cq);
+        fail(q);
+        q.setParameter(p2, STR_VALUE);
+        assertEquals(1, q.getResultList().size());
+    }
+
+    public void testUpdateParameterNotBoundFails() {
+        em.getTransaction().begin();
+        try {
+            Query q = em.createQuery("UPDATE Binder p SET p.p2=:p2 WHERE p.p1=:p1");
+            q.setParameter("p1", INT_VALUE);
+            try {
+                q.executeUpdate();
+                fail("Expected " + IllegalArgumentException.class.getName());
+            } catch (IllegalArgumentException ex) {
+                // good
+            }
+        } finally {
+            em.getTransaction().rollback();
+        }
+    }
+
+    public void testCachedQueryParameterNotBoundFails() {
+        String jpql = JPQL + "WHERE p.p1=:p1 AND p.p2=:p2";
+        for (int i = 0; i < 2; i++) {
+            Query q = em.createQuery(jpql);
+            q.setParameter("p1", INT_VALUE);
+            q.setParameter("p2", STR_VALUE);
+            assertEquals(1, q.getResultList().size());
+        }
+        Query q = em.createQuery(jpql);
+        q.setParameter("p1", INT_VALUE);
+        fail(q);
+    }
 
     void assertSetParameterFails(Query q, String name, Object v) {
         try {
