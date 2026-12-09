@@ -992,6 +992,23 @@ typically won't use these properties unless you are designing your own
 When true, SQL delete and update statements may use table aliases.
                     </para>
                 </listitem>
+                <listitem id="DBDictionary.AllowsAliasInUpdateTarget">
+                    <para>
+                    <indexterm>
+                        <primary>
+                            SQL
+                        </primary>
+                        <secondary>
+                            AllowsAliasInUpdateTarget
+                        </secondary>
+                    </indexterm>
+<literal>AllowsAliasInUpdateTarget</literal>:
+When true, and <literal>AllowsAliasInBulkClause</literal> is true, the
+columns assigned to in the SET clause of an SQL update statement are
+qualified with the table alias. When false, they are written without it,
+while the rest of the statement still uses the alias.
+                    </para>
+                </listitem>
                 <listitem id="DBDictionary.ArrayTypeName">
                     <para>
                     <indexterm>

@@ -262,6 +262,7 @@ public class DBDictionary
     public boolean requiresAliasForSubselect = false;
     public boolean requiresTargetForDelete = false;
     public boolean allowsAliasInBulkClause = true;
+    public boolean allowsAliasInUpdateTarget = true;
     public boolean supportsMultipleNontransactionalResultSets = true;
     public boolean requiresSearchStringEscapeForLike = false;
     public String searchStringEscape = "\\";
@@ -2410,7 +2411,7 @@ public class DBDictionary
             if (val == null)
                 val = new Null();
             Column col = fmd.getColumns()[0];
-            if (allowAlias) {
+            if (allowAlias && allowsAliasInUpdateTarget) {
               sql.append(sel.getColumnAlias(col));
             } else {
               sql.append(toDBName(col.getIdentifier()));

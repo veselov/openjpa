@@ -152,7 +152,9 @@ public class PostgresDictionary extends DBDictionary {
         schemaCase = SCHEMA_CASE_LOWER;
         rangePosition = RANGE_POST_LOCK;
         requiresAliasForSubselect = true;
-        allowsAliasInBulkClause = false;
+        // ESYNC-16200 PostgreSQL accepts a table alias in UPDATE and DELETE,
+        // but not on the column a SET clause assigns to.
+        allowsAliasInUpdateTarget = false;
 
         // single-quote escape will result in SELECT CURVAL('mysequence')
         lastGeneratedKeyQuery = "SELECT CURRVAL(''{1}_{0}_seq'')";
