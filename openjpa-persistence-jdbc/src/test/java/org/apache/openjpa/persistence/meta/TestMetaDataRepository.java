@@ -18,7 +18,21 @@
  */
 package org.apache.openjpa.persistence.meta;
 
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadInfo;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.apache.openjpa.enhance.PCRegistry;
 import org.apache.openjpa.meta.ClassMetaData;
@@ -106,5 +120,194 @@ public class TestMetaDataRepository extends AbstractPersistenceTestCase {
         emf = createNamedEMF(PU_NAME, "openjpa.MetaDataRepository", "Preload=true");
         assertTrue(MetaDataRepository.needsPreload(emf.getConfiguration()));
         emf.close();
+    }
+
+    public void testEmptyRegisteredClassesDoesNotAcquireRepositoryMonitor() throws Exception {
+        MetaDataRepository repo = new MetaDataRepository();
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            synchronized (repo) {
+                Future<Class<?>[]> result = executor.submit(() -> processRegisteredClasses(repo));
+                assertEquals(0, result.get(5, TimeUnit.SECONDS).length);
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    public void testPendingRegisteredClassesAcquireRepositoryMonitor() throws Exception {
+        ensureTestEntityRegistered();
+        ControlledRepository repo = new ControlledRepository(false, false);
+        repo.register(MdrTestEntity.class);
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        AtomicReference<Thread> worker = new AtomicReference<>();
+        CountDownLatch started = new CountDownLatch(1);
+        try {
+            Future<Class<?>[]> result;
+            synchronized (repo) {
+                result = executor.submit(() -> {
+                    worker.set(Thread.currentThread());
+                    started.countDown();
+                    return processRegisteredClasses(repo);
+                });
+                assertTrue(started.await(5, TimeUnit.SECONDS));
+                assertBlocked(worker.get(), repo);
+            }
+            assertEquals(MdrTestEntity.class, result.get(5, TimeUnit.SECONDS)[0]);
+            assertEquals(0, processRegisteredClasses(repo).length);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    public void testConcurrentRegistrationWaitsForProcessing() throws Exception {
+        assertConcurrentProcessing(false);
+    }
+
+    public void testReentrantProcessingRemainsVisibleUntilOuterProcessingCompletes() throws Exception {
+        assertConcurrentProcessing(true);
+    }
+
+    public void testProcessingFailureReleasesFastPathAndAllowsLaterRegistration() throws Exception {
+        ensureTestEntityRegistered();
+        ControlledRepository repo = new ControlledRepository(false, false);
+        repo.failFirst = true;
+        repo.register(MdrTestEntity.class);
+        try {
+            processRegisteredClasses(repo);
+            fail("Expected registration processing to fail");
+        } catch (InvocationTargetException e) {
+            assertEquals("deliberate test failure", e.getCause().getMessage());
+        }
+
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            synchronized (repo) {
+                Future<Class<?>[]> result = executor.submit(() -> processRegisteredClasses(repo));
+                assertEquals(0, result.get(5, TimeUnit.SECONDS).length);
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+        repo.register(MdrTestEntity.class);
+        assertEquals(MdrTestEntity.class, processRegisteredClasses(repo)[0]);
+    }
+
+    public void testRegisteredClassIsProcessedByConfiguredRepository() throws Exception {
+        OpenJPAEntityManagerFactorySPI emf = createNamedEMF(PU_NAME, "openjpa.MetaDataRepository", "Preload=true");
+        try {
+            MetaDataRepository repo = emf.getConfiguration().getMetaDataRepositoryInstance();
+            repo.register(MdrTestEntity.class);
+            Class<?>[] processed = processRegisteredClasses(repo);
+            assertTrue(Arrays.asList(processed).contains(MdrTestEntity.class));
+            assertNotNull(repo.getCachedMetaData(MdrTestEntity.class));
+        } finally {
+            closeEMF(emf);
+        }
+    }
+
+    private void assertConcurrentProcessing(boolean reenter) throws Exception {
+        ensureTestEntityRegistered();
+        ControlledRepository repo = new ControlledRepository(true, reenter);
+        repo.register(MdrTestEntity.class);
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        AtomicReference<Thread> worker = new AtomicReference<>();
+        CountDownLatch started = new CountDownLatch(1);
+        try {
+            Future<Class<?>[]> first = executor.submit(() -> processRegisteredClasses(repo));
+            assertTrue(repo.processing.await(5, TimeUnit.SECONDS));
+            if (!reenter) {
+                repo.register(MdrTestEntity.class);
+            }
+            Future<Class<?>[]> second = executor.submit(() -> {
+                worker.set(Thread.currentThread());
+                started.countDown();
+                return processRegisteredClasses(repo);
+            });
+            assertTrue(started.await(5, TimeUnit.SECONDS));
+            assertBlocked(worker.get(), repo);
+            repo.release.countDown();
+            assertEquals(MdrTestEntity.class, first.get(5, TimeUnit.SECONDS)[0]);
+            Class<?>[] secondResult = second.get(5, TimeUnit.SECONDS);
+            assertEquals(reenter ? 0 : 1, secondResult.length);
+            if (!reenter) {
+                assertEquals(MdrTestEntity.class, secondResult[0]);
+            }
+            assertEquals(0, processRegisteredClasses(repo).length);
+        } finally {
+            repo.release.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    private void ensureTestEntityRegistered() {
+        OpenJPAEntityManagerFactorySPI emf = createNamedEMF(PU_NAME);
+        try {
+            assertTrue(PCRegistry.isRegistered(MdrTestEntity.class));
+        } finally {
+            closeEMF(emf);
+        }
+    }
+
+    private static Class<?>[] processRegisteredClasses(MetaDataRepository repo) throws Exception {
+        Method method = MetaDataRepository.class
+            .getDeclaredMethod("processRegisteredClasses", ClassLoader.class);
+        method.setAccessible(true);
+        return (Class<?>[]) method.invoke(repo, TestMetaDataRepository.class.getClassLoader());
+    }
+
+    private void assertBlocked(Thread thread, Object monitor) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (thread.getState() != Thread.State.BLOCKED && thread.isAlive() && System.nanoTime() < deadline) {
+            Thread.sleep(1);
+        }
+        assertEquals("Expected the worker to wait for the repository monitor", Thread.State.BLOCKED, thread.getState());
+        ThreadInfo info = ManagementFactory.getThreadMXBean().getThreadInfo(thread.getId());
+        assertNotNull(info);
+        assertNotNull(info.getLockInfo());
+        assertEquals(System.identityHashCode(monitor), info.getLockInfo().getIdentityHashCode());
+    }
+
+    private static class ControlledRepository extends MetaDataRepository {
+        private final CountDownLatch processing = new CountDownLatch(1);
+        private final CountDownLatch release = new CountDownLatch(1);
+        private final AtomicInteger calls = new AtomicInteger();
+        private final boolean block;
+        private final boolean reenter;
+        private boolean failFirst;
+
+        private ControlledRepository(boolean block, boolean reenter) {
+            this.block = block;
+            this.reenter = reenter;
+        }
+
+        @Override
+        public Set<String> getPersistentTypeNames(boolean devpath, ClassLoader envLoader) {
+            if (calls.incrementAndGet() == 1) {
+                if (failFirst) {
+                    throw new IllegalStateException("deliberate test failure");
+                }
+                if (reenter) {
+                    register(MdrTestEntity.class);
+                    try {
+                        processRegisteredClasses(this);
+                    } catch (Exception e) {
+                        throw new AssertionError(e);
+                    }
+                }
+                if (block) {
+                    processing.countDown();
+                    try {
+                        if (!release.await(5, TimeUnit.SECONDS)) {
+                            throw new AssertionError("Timed out waiting to resume registration processing");
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(e);
+                    }
+                }
+            }
+            return Collections.singleton("not.a.registered.Type");
+        }
     }
 }

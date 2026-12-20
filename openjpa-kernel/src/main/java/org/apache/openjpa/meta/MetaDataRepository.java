@@ -145,6 +145,9 @@ public class MetaDataRepository implements PCRegistry.RegisterClassListener, Con
     // we buffer up any classes that register themselves to prevent
     // reentrancy errors if classes register during a current parse (common)
     private final Collection<Class<?>> _registered = new HashSet<>();
+    // Remains true until all reentrant processing has completed and the buffer is empty.
+    private volatile boolean _registeredPendingOrProcessing;
+    private int _registeredProcessing;
 
     // set of metadatas we're in the process of resolving
     private final List<ClassMetaData> _resolving = new ArrayList<>();
@@ -1463,7 +1466,10 @@ public class MetaDataRepository implements PCRegistry.RegisterClassListener, Con
             _impls.clear();
             _queries.clear();
             _seqs.clear();
-            _registered.clear();
+            synchronized (_registered) {
+                _registered.clear();
+                _registeredPendingOrProcessing = _registeredProcessing != 0;
+            }
             _factory.clear();
             _aliases.clear();
             _pawares.clear();
@@ -1621,6 +1627,7 @@ public class MetaDataRepository implements PCRegistry.RegisterClassListener, Con
         // buffer registered classes until an oid metadata request is made,
         // at which point we'll parse everything in the buffer
         synchronized (_registered) {
+            _registeredPendingOrProcessing = true;
             _registered.add(cls);
             registerAlias(cls);
         }
@@ -1644,20 +1651,38 @@ public class MetaDataRepository implements PCRegistry.RegisterClassListener, Con
     /**
      * Updates our data structures with the latest registered classes.
      * 
-     * This method is synchronized to make sure that all data structures are fully updated
-     *  before other threads attempt to call this method
+     * Processing is serialized so other threads wait for the data structures to be fully updated.
      */
-    synchronized Class<?>[] processRegisteredClasses(ClassLoader envLoader) {
+    Class<?>[] processRegisteredClasses(ClassLoader envLoader) {
+        if (!_registeredPendingOrProcessing) {
+            return EMPTY_CLASSES;
+        }
 
+        synchronized (this) {
+            synchronized (_registered) {
+                if (_registered.isEmpty()) {
+                    _registeredPendingOrProcessing = _registeredProcessing != 0;
+                    return EMPTY_CLASSES;
+                }
+                _registeredProcessing++;
+            }
+            try {
+                return processRegisteredClassesInternal(envLoader);
+            } finally {
+                synchronized (_registered) {
+                    _registeredProcessing--;
+                    _registeredPendingOrProcessing = _registeredProcessing != 0 || !_registered.isEmpty();
+                }
+            }
+        }
+    }
+
+    private Class<?>[] processRegisteredClassesInternal(ClassLoader envLoader) {
         Class<?>[] reg;
-        /*Synchronize `_registered` cache to block MetaDataRepository.register() from adding
+        /* Synchronize `_registered` cache to block MetaDataRepository.register() from adding
          * to the cache while we copy, causing a ConcurrentModificationException
          */
         synchronized (_registered) {
-            if (_registered.isEmpty()) {
-                return EMPTY_CLASSES;
-            }
-
             // copy into new collection to avoid concurrent mod errors on reentrant
             // registrations
             reg = _registered.toArray(new Class[_registered.size()]);
@@ -1718,11 +1743,7 @@ public class MetaDataRepository implements PCRegistry.RegisterClassListener, Con
             }
         }
         if (failed != null) {
-            if (_locking) {
-                synchronized (_registered) {
-                    _registered.addAll(failed);
-                }
-            } else {
+            synchronized (_registered) {
                 _registered.addAll(failed);
             }
         }

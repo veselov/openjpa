@@ -623,7 +623,8 @@ linkend="ref_guide_runtime_broker_finalization"/> for details.
                     <entry colname="desc">
 By default, the MetaDataRepository is lazily loaded which means that fair amounts of locking
 is used to ensure that metadata is processed properly. Enabling preloading allows OpenJPA to
-load metadata upfront and remove locking. See <xref linkend="ref_guide_meta_repository"/> for details.
+load metadata upfront and avoid the repository monitor for metadata lookups. Processing newly
+registered classes still uses synchronization. See <xref linkend="ref_guide_meta_repository"/> for details.
                     </entry>
                 </row>
             </tbody>
