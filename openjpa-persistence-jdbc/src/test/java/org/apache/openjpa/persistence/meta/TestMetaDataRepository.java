@@ -47,10 +47,21 @@ import org.apache.openjpa.persistence.xmlmapping.xmlbindings.myaddress.Address;
 
 public class TestMetaDataRepository extends AbstractPersistenceTestCase {
 	private final String PU_NAME = "mdr-pu";
+	private OpenJPAEntityManagerFactorySPI controlledEmf;
 
 	@Override
 	public void setUp() throws Exception {
 		super.setUp();
+	}
+
+	@Override
+	public void tearDown() throws Exception {
+		try {
+			closeEMF(controlledEmf);
+			controlledEmf = null;
+		} finally {
+			super.tearDown();
+		}
 	}
 
 	/**
@@ -136,8 +147,7 @@ public class TestMetaDataRepository extends AbstractPersistenceTestCase {
     }
 
     public void testPendingRegisteredClassesAcquireRepositoryMonitor() throws Exception {
-        ensureTestEntityRegistered();
-        ControlledRepository repo = new ControlledRepository(false, false);
+        ControlledRepository repo = newControlledRepository(false, false);
         repo.register(MdrTestEntity.class);
         ExecutorService executor = Executors.newSingleThreadExecutor();
         AtomicReference<Thread> worker = new AtomicReference<>();
@@ -152,9 +162,12 @@ public class TestMetaDataRepository extends AbstractPersistenceTestCase {
                 });
                 assertTrue(started.await(5, TimeUnit.SECONDS));
                 assertBlocked(worker.get(), repo);
+                assertEquals(0, repo.processed.get());
             }
             assertEquals(MdrTestEntity.class, result.get(5, TimeUnit.SECONDS)[0]);
+            assertEquals(1, repo.processed.get());
             assertEquals(0, processRegisteredClasses(repo).length);
+            assertEquals(1, repo.processed.get());
         } finally {
             executor.shutdownNow();
         }
@@ -169,8 +182,7 @@ public class TestMetaDataRepository extends AbstractPersistenceTestCase {
     }
 
     public void testProcessingFailureReleasesFastPathAndAllowsLaterRegistration() throws Exception {
-        ensureTestEntityRegistered();
-        ControlledRepository repo = new ControlledRepository(false, false);
+        ControlledRepository repo = newControlledRepository(false, false);
         repo.failFirst = true;
         repo.register(MdrTestEntity.class);
         try {
@@ -179,6 +191,7 @@ public class TestMetaDataRepository extends AbstractPersistenceTestCase {
         } catch (InvocationTargetException e) {
             assertEquals("deliberate test failure", e.getCause().getMessage());
         }
+        assertEquals(0, repo.processed.get());
 
         ExecutorService executor = Executors.newSingleThreadExecutor();
         try {
@@ -191,6 +204,7 @@ public class TestMetaDataRepository extends AbstractPersistenceTestCase {
         }
         repo.register(MdrTestEntity.class);
         assertEquals(MdrTestEntity.class, processRegisteredClasses(repo)[0]);
+        assertEquals(1, repo.processed.get());
     }
 
     public void testRegisteredClassIsProcessedByConfiguredRepository() throws Exception {
@@ -207,8 +221,7 @@ public class TestMetaDataRepository extends AbstractPersistenceTestCase {
     }
 
     private void assertConcurrentProcessing(boolean reenter) throws Exception {
-        ensureTestEntityRegistered();
-        ControlledRepository repo = new ControlledRepository(true, reenter);
+        ControlledRepository repo = newControlledRepository(true, reenter);
         repo.register(MdrTestEntity.class);
         ExecutorService executor = Executors.newFixedThreadPool(2);
         AtomicReference<Thread> worker = new AtomicReference<>();
@@ -226,6 +239,8 @@ public class TestMetaDataRepository extends AbstractPersistenceTestCase {
             });
             assertTrue(started.await(5, TimeUnit.SECONDS));
             assertBlocked(worker.get(), repo);
+            // The reentrant call completes real processing before the outer call blocks.
+            assertEquals(reenter ? 1 : 0, repo.processed.get());
             repo.release.countDown();
             assertEquals(MdrTestEntity.class, first.get(5, TimeUnit.SECONDS)[0]);
             Class<?>[] secondResult = second.get(5, TimeUnit.SECONDS);
@@ -233,20 +248,23 @@ public class TestMetaDataRepository extends AbstractPersistenceTestCase {
             if (!reenter) {
                 assertEquals(MdrTestEntity.class, secondResult[0]);
             }
+            assertEquals(2, repo.processed.get());
             assertEquals(0, processRegisteredClasses(repo).length);
+            assertEquals(2, repo.processed.get());
         } finally {
             repo.release.countDown();
             executor.shutdownNow();
         }
     }
 
-    private void ensureTestEntityRegistered() {
-        OpenJPAEntityManagerFactorySPI emf = createNamedEMF(PU_NAME);
-        try {
-            assertTrue(PCRegistry.isRegistered(MdrTestEntity.class));
-        } finally {
-            closeEMF(emf);
-        }
+    private ControlledRepository newControlledRepository(boolean block, boolean reenter) {
+        controlledEmf = createNamedEMF(PU_NAME);
+        assertTrue(PCRegistry.isRegistered(MdrTestEntity.class));
+        ControlledRepository repo = new ControlledRepository(block, reenter);
+        // Real processing of registered classes needs the configuration and metadata factory.
+        repo.setConfiguration(controlledEmf.getConfiguration());
+        repo.endConfiguration();
+        return repo;
     }
 
     private static Class<?>[] processRegisteredClasses(MetaDataRepository repo) throws Exception {
@@ -272,6 +290,8 @@ public class TestMetaDataRepository extends AbstractPersistenceTestCase {
         private final CountDownLatch processing = new CountDownLatch(1);
         private final CountDownLatch release = new CountDownLatch(1);
         private final AtomicInteger calls = new AtomicInteger();
+        private final AtomicInteger processed = new AtomicInteger();
+        private final ThreadLocal<Boolean> registering = new ThreadLocal<>();
         private final boolean block;
         private final boolean reenter;
         private boolean failFirst;
@@ -279,6 +299,25 @@ public class TestMetaDataRepository extends AbstractPersistenceTestCase {
         private ControlledRepository(boolean block, boolean reenter) {
             this.block = block;
             this.reenter = reenter;
+        }
+
+        @Override
+        public void register(Class<?> cls) {
+            registering.set(Boolean.TRUE);
+            try {
+                super.register(cls);
+            } finally {
+                registering.remove();
+            }
+        }
+
+        // Outside register(), this is only called as the final step of processing a registered class.
+        @Override
+        public void registerAlias(String alias, Class<?> cls) {
+            if (registering.get() == null && cls == MdrTestEntity.class) {
+                processed.incrementAndGet();
+            }
+            super.registerAlias(alias, cls);
         }
 
         @Override
@@ -307,7 +346,7 @@ public class TestMetaDataRepository extends AbstractPersistenceTestCase {
                     }
                 }
             }
-            return Collections.singleton("not.a.registered.Type");
+            return Collections.singleton(MdrTestEntity.class.getName());
         }
     }
 }
