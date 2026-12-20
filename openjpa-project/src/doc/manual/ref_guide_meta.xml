@@ -127,9 +127,10 @@ scanned for annotated JPA entities.
 		<listitem><para>
 			<literal>Preload</literal>: A boolean property. If true, OpenJPA will eagerly load the repository on
 			EntityManagerFactory creation. As a result, all Entity classes will be eagerly loaded by the JVM.
-                        Once MetaData preloading completes, all locking is removed from the MetaDataRepository and this will
-                        result in a much more scalable repository. If false, the repository will be lazily loaded as Entity
-                        classes are loaded by the JVM. The default value is false.
+                        Once MetaData preloading completes, metadata lookups avoid the repository monitor, improving
+                        scalability. Processing newly registered classes still uses synchronization. If false, the
+                        repository will be lazily loaded as Entity classes are loaded by the JVM. The default
+                        value is false.
 			</para>
             	</listitem>
             	</itemizedlist>
