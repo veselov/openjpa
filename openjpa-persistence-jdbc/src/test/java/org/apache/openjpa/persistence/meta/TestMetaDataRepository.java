@@ -181,6 +181,50 @@ public class TestMetaDataRepository extends AbstractPersistenceTestCase {
         assertConcurrentProcessing(true);
     }
 
+    /*
+     * Added a regression test for clear() during registration processing. It verifies
+     * that clear() discards queued registrations without hiding the batch already in
+     * flight: a second caller still waits for the repository monitor, and the empty-buffer
+     * fast path resumes once processing finishes. No production code changed.
+     */
+    public void testClearDoesNotHideInFlightRegistrationProcessing() throws Exception {
+        ControlledRepository repo = newControlledRepository(true, false);
+        repo.disableLockingAsAfterPreload();
+        repo.register(MdrTestEntity.class);
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        AtomicReference<Thread> worker = new AtomicReference<>();
+        CountDownLatch started = new CountDownLatch(1);
+        try {
+            Future<Class<?>[]> first = executor.submit(() -> processRegisteredClasses(repo));
+            assertTrue(repo.processing.await(5, TimeUnit.SECONDS));
+
+            // Clear a queued registration while the first batch is still in flight.
+            repo.register(MdrTestEntity.class);
+            repo.clear();
+
+            Future<Class<?>[]> second = executor.submit(() -> {
+                worker.set(Thread.currentThread());
+                started.countDown();
+                return processRegisteredClasses(repo);
+            });
+            assertTrue(started.await(5, TimeUnit.SECONDS));
+            assertBlocked(worker.get(), repo);
+            repo.release.countDown();
+
+            assertEquals(Collections.singletonList(MdrTestEntity.class), Arrays.asList(first.get(5, TimeUnit.SECONDS)));
+            assertEquals(0, second.get(5, TimeUnit.SECONDS).length);
+            assertEquals(1, repo.processed.get());
+
+            synchronized (repo) {
+                Future<Class<?>[]> result = executor.submit(() -> processRegisteredClasses(repo));
+                assertEquals(0, result.get(5, TimeUnit.SECONDS).length);
+            }
+        } finally {
+            repo.release.countDown();
+            executor.shutdownNow();
+        }
+    }
+
     public void testProcessingFailureReleasesFastPathAndAllowsLaterRegistration() throws Exception {
         ControlledRepository repo = newControlledRepository(false, false);
         repo.failFirst = true;
@@ -334,6 +378,10 @@ public class TestMetaDataRepository extends AbstractPersistenceTestCase {
         private ControlledRepository(boolean block, boolean reenter) {
             this.block = block;
             this.reenter = reenter;
+        }
+
+        private void disableLockingAsAfterPreload() {
+            _locking = false;
         }
 
         @Override
