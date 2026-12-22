@@ -18,6 +18,9 @@
  */
 package org.apache.openjpa.persistence.meta;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadInfo;
 import java.lang.reflect.InvocationTargetException;
@@ -25,20 +28,29 @@ import java.lang.reflect.Method;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Set;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.apache.openjpa.enhance.PCRegistry;
+import org.apache.openjpa.jdbc.meta.ClassMapping;
+import org.apache.openjpa.jdbc.meta.MappingRepository;
 import org.apache.openjpa.meta.ClassMetaData;
 import org.apache.openjpa.meta.MetaDataRepository;
 import org.apache.openjpa.meta.QueryMetaData;
 import org.apache.openjpa.persistence.OpenJPAEntityManagerFactorySPI;
+import org.apache.openjpa.persistence.jdbc.annotations.Flat1;
+import org.apache.openjpa.persistence.jdbc.annotations.Flat2;
+import org.apache.openjpa.persistence.jdbc.query.domain.Game;
+import org.apache.openjpa.persistence.jdbc.query.domain.IndoorGame;
 import org.apache.openjpa.persistence.test.AbstractPersistenceTestCase;
 import org.apache.openjpa.persistence.xmlmapping.entities.Customer;
 import org.apache.openjpa.persistence.xmlmapping.entities.EAddress;
@@ -295,6 +307,200 @@ public class TestMetaDataRepository extends AbstractPersistenceTestCase {
             assertNotNull(repo.getCachedMetaData(MdrTestEntity.class));
         } finally {
             closeEMF(emf);
+        }
+    }
+
+    /**
+     * Production configuration (Preload=true): once preload has processed every listed type, the
+     * subclass lookups that dominated the blocked-thread samples must not take the idle repository
+     * monitor. Both caches are warmed first, so the worker exercises the steady-state query path.
+     */
+    public void testSubclassMappingLookupsSkipIdleMonitorAfterPreload() throws Exception {
+        OpenJPAEntityManagerFactorySPI emf = createNamedEMF("test", Flat1.class, Flat2.class,
+            Game.class, IndoorGame.class, "openjpa.MetaDataRepository", "Preload=true");
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            MappingRepository repo = (MappingRepository) emf.getConfiguration().getMetaDataRepositoryInstance();
+            ClassMapping flat = (ClassMapping) repo.getCachedMetaData(Flat1.class);
+            ClassMapping tpc = (ClassMapping) repo.getCachedMetaData(Game.class);
+            assertNotNull("Flat1 should have been preloaded", flat);
+            assertNotNull("Game should have been preloaded", tpc);
+            assertSubclassMappings(flat, Flat2.class, Flat1.class);
+            assertSubclassMappings(tpc, null, Game.class, IndoorGame.class);
+
+            synchronized (repo) {
+                assertSubclassMappings(getWithoutMonitor(executor, flat::getJoinablePCSubclassMappings, repo,
+                    "getJoinablePCSubclassMappings()"), Flat2.class);
+                assertSubclassMappings(getWithoutMonitor(executor, tpc::getIndependentAssignableMappings, repo,
+                    "getIndependentAssignableMappings()"), Game.class, IndoorGame.class);
+            }
+        } finally {
+            shutdown(executor);
+            closeEMF(emf);
+        }
+    }
+
+    /**
+     * A subclass whose class is first initialized after its base mapping's subclass caches are warm
+     * reaches the repository only through the PCRegistry callback. Preload=true cannot produce this:
+     * preload initializes every listed type and later registrations of unlisted types are filtered.
+     * The hierarchies are loaded by a private class loader so no other test in this JVM can have
+     * initialized the subclasses already. While a registration is pending, each lookup must wait for
+     * the repository monitor instead of returning its stale cache; the old fully synchronized
+     * implementation passes this test, whereas a fast path that skipped pending work would not.
+     */
+    public void testSubclassMappingLookupsWaitForAndRefreshOnLateRegistration() throws Exception {
+        OpenJPAEntityManagerFactorySPI emf = createNamedEMF("test", Flat1.class, Flat2.class,
+            Game.class, IndoorGame.class);
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            // Creating a broker registers the repository as a PCRegistry listener.
+            emf.createEntityManager().close();
+            MappingRepository repo = (MappingRepository) emf.getConfiguration().getMetaDataRepositoryInstance();
+            ClassLoader loader = new IsolatingClassLoader(getClass().getClassLoader(),
+                Flat1.class, Flat2.class, Game.class, IndoorGame.class);
+            ClassMapping flat = repo.getMapping(initialize(Flat1.class, loader), loader, true);
+            ClassMapping tpc = repo.getMapping(initialize(Game.class, loader), loader, true);
+            assertSubclassMappings(flat, null, flat.getDescribedType());
+            assertSubclassMappings(tpc, null, tpc.getDescribedType());
+
+            Class<?> flatSub = initialize(Flat2.class, loader);
+            assertSubclassMappings(getAfterPendingRegistration(executor, flat::getJoinablePCSubclassMappings, repo),
+                flatSub);
+
+            Class<?> tpcSub = initialize(IndoorGame.class, loader);
+            assertSubclassMappings(getAfterPendingRegistration(executor, tpc::getIndependentAssignableMappings, repo),
+                tpc.getDescribedType(), tpcSub);
+            assertSubclassMappings(flat, flatSub, flat.getDescribedType());
+        } finally {
+            shutdown(executor);
+            closeEMF(emf);
+        }
+    }
+
+    private static void assertSubclassMappings(ClassMapping base, Class<?> joinable, Class<?>... independent) {
+        assertSubclassMappings(base.getJoinablePCSubclassMappings(), joinable == null ? new Class<?>[0]
+            : new Class<?>[] { joinable });
+        assertSubclassMappings(base.getIndependentAssignableMappings(), independent);
+    }
+
+    private static void assertSubclassMappings(ClassMapping[] mappings, Class<?>... expected) {
+        Class<?>[] actual = new Class<?>[mappings.length];
+        for (int i = 0; i < mappings.length; i++) {
+            actual[i] = mappings[i].getDescribedType();
+        }
+        assertEquals(Arrays.asList(expected), Arrays.asList(actual));
+    }
+
+    private static Class<?> initialize(Class<?> type, ClassLoader loader) throws ClassNotFoundException {
+        Class<?> cls = Class.forName(type.getName(), true, loader);
+        assertSame("The class must come from the isolating loader", loader, cls.getClassLoader());
+        return cls;
+    }
+
+    private static <T> T getWithoutMonitor(ExecutorService executor, Callable<T> lookup, Object monitor,
+        String description) throws Exception {
+        AtomicReference<Thread> worker = new AtomicReference<>();
+        Future<T> result = executor.submit(() -> {
+            worker.set(Thread.currentThread());
+            return lookup.call();
+        });
+        try {
+            return result.get(5, TimeUnit.SECONDS);
+        } catch (TimeoutException e) {
+            fail(description + " did not complete while the test held the idle repository monitor. "
+                + describeThread(worker.get(), monitor));
+            return null;
+        }
+    }
+
+    private <T> T getAfterPendingRegistration(ExecutorService executor, Callable<T> lookup, Object monitor)
+        throws Exception {
+        AtomicReference<Thread> worker = new AtomicReference<>();
+        CountDownLatch started = new CountDownLatch(1);
+        Future<T> result;
+        synchronized (monitor) {
+            result = executor.submit(() -> {
+                worker.set(Thread.currentThread());
+                started.countDown();
+                return lookup.call();
+            });
+            assertTrue(started.await(5, TimeUnit.SECONDS));
+            assertBlocked(worker.get(), monitor);
+        }
+        return result.get(5, TimeUnit.SECONDS);
+    }
+
+    private static String describeThread(Thread thread, Object monitor) {
+        if (thread == null) {
+            return "The worker never started.";
+        }
+        ThreadInfo info = ManagementFactory.getThreadMXBean().getThreadInfo(thread.getId(), Integer.MAX_VALUE);
+        if (info == null) {
+            return "Worker state: " + thread.getState();
+        }
+        StringBuilder buf = new StringBuilder("Worker state: ").append(info.getThreadState());
+        if (info.getLockInfo() != null) {
+            buf.append(", waiting on ").append(info.getLockInfo())
+                .append(info.getLockInfo().getIdentityHashCode() == System.identityHashCode(monitor)
+                    ? " (the repository monitor)" : "");
+        }
+        for (StackTraceElement element : info.getStackTrace()) {
+            buf.append(System.lineSeparator()).append("\tat ").append(element);
+        }
+        return buf.toString();
+    }
+
+    private static void shutdown(ExecutorService executor) throws InterruptedException {
+        executor.shutdownNow();
+        assertTrue("The lookup worker did not stop", executor.awaitTermination(5, TimeUnit.SECONDS));
+    }
+
+    /**
+     * Defines its own copies of the given (enhanced) classes and delegates everything else.
+     */
+    private static class IsolatingClassLoader extends ClassLoader {
+        private final Set<String> names = new HashSet<>();
+
+        private IsolatingClassLoader(ClassLoader parent, Class<?>... types) {
+            super(parent);
+            for (Class<?> type : types) {
+                names.add(type.getName());
+            }
+        }
+
+        @Override
+        protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+            if (!names.contains(name)) {
+                return super.loadClass(name, resolve);
+            }
+            synchronized (getClassLoadingLock(name)) {
+                Class<?> cls = findLoadedClass(name);
+                if (cls == null) {
+                    byte[] bytes = readClass(name);
+                    cls = defineClass(name, bytes, 0, bytes.length);
+                }
+                if (resolve) {
+                    resolveClass(cls);
+                }
+                return cls;
+            }
+        }
+
+        private byte[] readClass(String name) throws ClassNotFoundException {
+            try (InputStream in = getParent().getResourceAsStream(name.replace('.', '/') + ".class")) {
+                if (in == null) {
+                    throw new ClassNotFoundException(name);
+                }
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                for (int n; (n = in.read(buf)) != -1;) {
+                    out.write(buf, 0, n);
+                }
+                return out.toByteArray();
+            } catch (IOException e) {
+                throw new ClassNotFoundException(name, e);
+            }
         }
     }
 
